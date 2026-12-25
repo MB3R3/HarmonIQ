@@ -280,17 +280,31 @@ CSRF_TRUSTED_ORIGINS = env_list(
     ] if DEBUG else [],
 )
 
-# The React app (Vercel in production) and the Django API (Cloud Run) are
-# different sites, so Django's default SameSite=Lax cookies would NOT be sent
-# on the frontend's cross-origin fetch requests. SameSite=None is therefore
-# required in both environments for SessionAuthentication to keep working;
-# CSRF is still fully enforced via the X-CSRFToken header.
+# Cookie SameSite/Secure policy is environment-specific.
+# 
+# Production (Vercel frontend + Cloud Run/Railway API, both HTTPS): the
+# frontend and API are different sites, so cross-site credentialed cookies
+# require SameSite=None with the Secure attribute. Both are set together.
 #
-# SameSite=None cookies are only sent over HTTPS by browsers, so the Secure
-# flags stay on in development exactly as before, and local HTTP keeps working
-# through the same configuration as before this change.
-SESSION_COOKIE_SAMESITE = "None"
-CSRF_COOKIE_SAMESITE = "None"
+# Local development (DEBUG=True, plain HTTP): SameSite=None is unusable over
+# HTTP (requires Secure, which cannot be set on HTTP), and SameSite=Lax only
+# sends cookies on same-site requests. For localhost-to-localhost same-site
+# requests to work, the frontend and backend must use consistent hostnames
+# (both localhost). CSRF is still fully enforced via the X-CSRFToken header.
+if DEBUG:
+    # Development: use Lax SameSite and disable Secure for HTTP compatibility.
+    # The frontend and backend must use consistent hostnames (both localhost)
+    # for Lax cookies to be sent on cross-origin same-site requests.
+    SESSION_COOKIE_SAMESITE = "Lax"
+    CSRF_COOKIE_SAMESITE = "Lax"
+    SESSION_COOKIE_SECURE = False
+    CSRF_COOKIE_SECURE = False
+else:
+    # Production: use SameSite=None with Secure=True for cross-site HTTPS.
+    SESSION_COOKIE_SAMESITE = "None"
+    CSRF_COOKIE_SAMESITE = "None"
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
 
 # Internationalization
 # https://docs.djangoproject.com/en/5.2/topics/i18n/
@@ -355,9 +369,6 @@ if not DEBUG:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 
     SECURE_SSL_REDIRECT = env_bool("SECURE_SSL_REDIRECT", default=True)
-
-    SESSION_COOKIE_SECURE = True
-    CSRF_COOKIE_SECURE = True
 
     SECURE_HSTS_SECONDS = int(env("SECURE_HSTS_SECONDS", "31536000"))
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True

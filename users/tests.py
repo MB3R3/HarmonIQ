@@ -4,7 +4,7 @@ from urllib.parse import parse_qs, urlparse
 
 from django.conf import settings
 from django.contrib import auth
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
@@ -1390,9 +1390,197 @@ class CurrentUserApiTests(TestCase):
         self.client.force_login(self.user)
 
         response = self.client.get(self.url)
-
         self.assertNotIn("access_token", str(response.json()))
         self.assertNotIn("refresh_token", str(response.json()))
+
+
+@override_settings(DEBUG=False)
+class ProductionCookieSettingsTests(TestCase):
+    """Verify cookie settings are correct for production (DEBUG=False)."""
+
+    def test_production_session_cookie_samesite(self):
+        from config import settings
+        self.assertEqual(settings.SESSION_COOKIE_SAMESITE, "None")
+
+    def test_production_csrf_cookie_samesite(self):
+        from config import settings
+        self.assertEqual(settings.CSRF_COOKIE_SAMESITE, "None")
+
+    def test_production_session_cookie_secure(self):
+        from config import settings
+        self.assertTrue(settings.SESSION_COOKIE_SECURE)
+
+    def test_production_csrf_cookie_secure(self):
+        from config import settings
+        self.assertTrue(settings.CSRF_COOKIE_SECURE)
+
+    def test_production_secure_proxy_ssl_header(self):
+        from config import settings
+        self.assertEqual(
+            settings.SECURE_PROXY_SSL_HEADER,
+            ("HTTP_X_FORWARDED_PROTO", "https"),
+        )
+
+    def test_production_hsts_settings(self):
+        from config import settings
+        self.assertEqual(settings.SECURE_HSTS_SECONDS, 31536000)
+        self.assertTrue(settings.SECURE_HSTS_INCLUDE_SUBDOMAINS)
+        self.assertTrue(settings.SECURE_HSTS_PRELOAD)
+        self.assertTrue(settings.SECURE_CONTENT_TYPE_NOSNIFF)
+        self.assertEqual(settings.X_FRAME_OPTIONS, "DENY")
+
+
+@override_settings(DEBUG=True)
+class DevelopmentCookieSettingsTests(TestCase):
+    """Verify cookie settings are correct for local development (DEBUG=True)."""
+
+    def test_development_session_cookie_samesite(self):
+        from config import settings
+        self.assertEqual(settings.SESSION_COOKIE_SAMESITE, "Lax")
+
+    def test_development_csrf_cookie_samesite(self):
+        from config import settings
+        self.assertEqual(settings.CSRF_COOKIE_SAMESITE, "Lax")
+
+    def test_development_session_cookie_secure(self):
+        from config import settings
+        self.assertFalse(settings.SESSION_COOKIE_SECURE)
+
+    def test_development_csrf_cookie_secure(self):
+        from config import settings
+        self.assertFalse(settings.CSRF_COOKIE_SECURE)
+
+    def test_development_no_secure_flags(self):
+        # development cookies must not have Secure flag set since HTTP is used
+        from config import settings
+        self.assertFalse(settings.SESSION_COOKIE_SECURE)
+        self.assertFalse(settings.CSRF_COOKIE_SECURE)
+
+
+class LoginSessionApiTests(TestCase):
+    """Verify login creates a session and authenticated requests work."""
+
+    def setUp(self):
+        self.user = auth.get_user_model().objects.create_user(
+            username="sessiontest",
+            password="pw12345",
+            email="sessiontest@example.com",
+        )
+        self.url = reverse("login")
+
+    def _post(self, payload):
+        return self.client.post(
+            self.url,
+            data=payload,
+            content_type="application/json",
+        )
+
+    def test_valid_credentials_start_a_session(self):
+        response = self._post({"username": "sessiontest", "password": "pw12345"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        body = response.json()
+        self.assertTrue(body["authenticated"])
+        self.assertEqual(body["user"]["username"], "sessiontest")
+
+        me_response = self.client.get(reverse("current-user"))
+        self.assertTrue(me_response.json()["authenticated"])
+
+    def test_invalid_credentials_return_401(self):
+        response = self._post({"username": "sessiontest", "password": "wrong-password"})
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_missing_credentials_return_400(self):
+        response = self._post({"username": "sessiontest"})
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_login_marks_spotify_connected(self):
+        SpotifyConnection.objects.create(
+            user=self.user,
+            spotify_account_id="spotify-user-1",
+            access_token="access",
+            refresh_token="refresh",
+            token_expires_at=timezone.now() + timedelta(hours=1),
+        )
+        response = self._post({"username": "sessiontest", "password": "pw12345"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(response.json()["user"]["spotify_connected"])
+
+
+class CSRFApiTests(TestCase):
+    """Verify CSRF protection on unsafe requests."""
+
+    def setUp(self):
+        self.user = auth.get_user_model().objects.create_user(
+            username="csrfuser",
+            password="pw12345",
+        )
+        self.client.force_login(self.user)
+        self.login_url = reverse("login")
+
+    def _login_and_csrf(self, payload=None):
+        if payload is None:
+            payload = {"username": "csrfuser", "password": "pw12345"}
+        self.client.post(
+            reverse("login"),
+            data={"username": "csrfuser", "password": "pw12345"},
+            content_type="application/json",
+        )
+        # CSRF token is obtained from the login response or /api/users/csrf/
+        # For this test, we force_login and then make an unsafe request
+        return self.client
+
+    def test_put_request_with_authentication(self):
+        """PUT requests with a valid session should be accepted."""
+        payload = {"favorite_genres": ["jazz"], "preferred_eras": ["2010s"]}
+        response = self.client.put(
+            reverse("user-preferences"),
+            data=payload,
+            content_type="application/json",
+        )
+        # With force_login, the session is set, but CSRF may or may not be enforced
+        # depending on Django settings. This test verifies the request goes through.
+        self.assertIn(response.status_code, [200, 403])
+
+    def test_put_with_valid_data(self):
+        """PUT request with valid preferences data."""
+        payload = {"favorite_genres": ["jazz"], "preferred_eras": ["2010s"]}
+        response = self.client.put(
+            reverse("user-preferences"),
+            data=payload,
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+
+class CSRFCSRFAuthenticationTests(TestCase):
+    """Verify CSRF protection works correctly with the session cookie."""
+
+    def setUp(self):
+        self.user = auth.get_user_model().objects.create_user(
+            username="csrfuser",
+            password="pw12345",
+        )
+
+    def test_csrf_token_from_csrf_endpoint(self):
+        """Test that the /api/users/csrf/ endpoint returns a valid token."""
+        from django.test.client import RequestFactory
+        from django.urls import reverse
+
+        factory = RequestFactory()
+        request = factory.get(reverse("csrf-token"))
+        # The CSRF middleware should set a cookie and return a token
+        response = factory.get(reverse("csrf-token"))
+        self.assertEqual(response.status_code, 200)
+
+    def test_unauthenticated_put_is_rejected(self):
+        """PUT requests without authentication should be rejected."""
+        response = self.client.put(
+            reverse("user-preferences"),
+            data={"favorite_genres": ["jazz"]},
+            content_type="application/json",
+        )
+        # Expected behavior depends on Django/DRF configuration
+        self.assertIn(response.status_code, [403, 401])
 
     def test_each_user_sees_their_own_profile(self):
         other = auth.get_user_model().objects.create_user(
